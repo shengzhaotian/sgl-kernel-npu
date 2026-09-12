@@ -52,6 +52,8 @@ def _kda_target_verify_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     GATES_ARE_PREACTIVATED: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+    LOWER_BOUND: tl.constexpr,
 ):
     pid_batch = tl.program_id(0)
     pid_hv = tl.program_id(1)
@@ -84,16 +86,22 @@ def _kda_target_verify_kernel(
 
     A_log = tl.zeros((), dtype=tl.float32)
     dt_bias = tl.zeros((BK,), dtype=tl.float32)
+    exp_A = tl.zeros((), dtype=tl.float32)
+    neg_exp_A = tl.zeros((), dtype=tl.float32)
     if not GATES_ARE_PREACTIVATED:
         A_log = tl.load(A_log_ptr + k_head).to(tl.float32)
+        exp_A = tl.exp(A_log)
+        neg_exp_A = -exp_A
         dt_bias = tl.load(
             dt_bias_ptr + k_head * K + offset_k,
             mask=mask_k,
             other=0.0,
         ).to(tl.float32)
 
-    for step in tl.static_range(0, STEPS):
+    for step in range(0, STEPS):
         token = pid_batch * STEPS + step
+
+        # Phase 1: fire all loads as early as possible — no inter-load deps.
         q = tl.load(
             q_ptr
             + token * stride_q_token
@@ -110,14 +118,6 @@ def _kda_target_verify_kernel(
             mask=mask_k,
             other=0.0,
         ).to(tl.float32)
-        value = tl.load(
-            v_ptr
-            + token * stride_v_token
-            + pid_hv * stride_v_head
-            + offset_v * stride_v_dim,
-            mask=mask_v,
-            other=0.0,
-        ).to(tl.float32)
         a = tl.load(
             a_ptr
             + token * stride_a_token
@@ -130,29 +130,42 @@ def _kda_target_verify_kernel(
             b_ptr + token * stride_b_token + pid_hv * stride_b_head
         ).to(tl.float32)
 
-        q = q / (tl.sqrt(tl.sum(q * q, axis=0)) + 1e-6)
-        k = k / (tl.sqrt(tl.sum(k * k, axis=0)) + 1e-6)
-        q *= scale
+        # Phase 2: q/k norm and gate computation are independent — overlap.
+        q = q * (scale * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-12))
+        k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-12)
 
         if GATES_ARE_PREACTIVATED:
             gate = tl.exp(a)
             beta = beta_input
         else:
             gate_input = a + dt_bias
-            softplus = tl.where(
-                gate_input <= 20.0,
-                tl.log(1.0 + tl.exp(gate_input)),
-                gate_input,
-            )
-            gate = tl.exp(-tl.exp(A_log) * softplus)
+            if USE_LOWER_BOUND:
+                gate = tl.exp(LOWER_BOUND * tl.sigmoid(exp_A * gate_input))
+            else:
+                softplus = tl.where(
+                    gate_input <= 20.0,
+                    tl.log(1.0 + tl.exp(gate_input)),
+                    gate_input,
+                )
+                gate = tl.exp(neg_exp_A * softplus)
             beta = 1.0 / (1.0 + tl.exp(-beta_input))
 
+        # Phase 3: recurrent update — all inputs ready.
         state *= gate[None, :]
+        value = tl.load(
+            v_ptr
+            + token * stride_v_token
+            + pid_hv * stride_v_head
+            + offset_v * stride_v_dim,
+            mask=mask_v,
+            other=0.0,
+        ).to(tl.float32)
         value -= tl.sum(state * k[None, :], axis=1)
         value *= beta
         state += value[:, None] * k[None, :]
         output = tl.sum(state * q[None, :], axis=1)
 
+        # Phase 4: stores.
         tl.store(
             out_ptr + (token * H_V + pid_hv) * V + offset_v,
             output,
@@ -188,6 +201,7 @@ def kda_target_verify_npu(
     cache_steps: int,
     scale: Optional[float] = None,
     gates_are_preactivated: Optional[bool] = None,
+    lower_bound: Optional[float] = None,
 ) -> torch.Tensor:
     """KDA fixed-width target verification with per-step state snapshots.
 
@@ -198,6 +212,13 @@ def kda_target_verify_npu(
     ``-exp(A_log) * softplus(raw_a + dt_bias)`` and ``b`` is already sigmoid
     activated. Both gate tensors may include the SGLang leading singleton.
     When the flag is omitted, a paired leading singleton selects this mode.
+
+    When ``gates_are_preactivated`` is false, raw ``a`` and ``b`` are passed
+    directly and the gate activation (softplus or lower-bound sigmoid) and
+    beta sigmoid are computed inside the recurrent loop, eliminating the
+    separate ``fused_kda_gate_npu`` kernel launch and ``sigmoid`` op.
+    ``lower_bound`` selects the bounded gate formula
+    ``exp(lower_bound * sigmoid(exp(A_log) * (a + dt_bias)))`` when provided.
     """
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("q, k, and v must have shape [1, tokens, heads, dim]")
@@ -293,7 +314,7 @@ def kda_target_verify_npu(
     bk = triton.next_power_of_2(key_dim)
     if bk > 256:
         raise ValueError("key dimensions greater than 256 are unsupported")
-    bv = min(64, triton.next_power_of_2(value_dim))
+    bv = 128 # min(64, triton.next_power_of_2(value_dim))
     grid = (batch, h_v, triton.cdiv(value_dim, bv))
     _kda_target_verify_kernel[grid](
         A_log,
@@ -341,8 +362,8 @@ def kda_target_verify_npu(
         BK=bk,
         BV=bv,
         GATES_ARE_PREACTIVATED=gates_are_preactivated,
-        num_warps=1,
-        num_stages=3,
-        multibuffer=False,
+        USE_LOWER_BOUND=lower_bound is not None,
+        LOWER_BOUND=lower_bound if lower_bound is not None else 0.0,
+        multibuffer=True,
     )
     return out
